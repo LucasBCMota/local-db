@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+# --- AI/Claude (start-repo) ---
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.mcp.json
+specs/
