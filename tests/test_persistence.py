@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
 
+import pytest
+
 from local_db import Database
 
 
@@ -90,6 +92,25 @@ def test_update_and_delete_survive_reopen(tmp_path):
     assert users.get(1).name == "renamed"
     assert users.get(2) is None
     assert len(users) == 1
+
+
+def test_fsync_mode_roundtrip(tmp_path):
+    path = tmp_path / "app.db"
+    with Database.open(path, fsync=True) as db:
+        db.collection("users", model=User).insert(sample_user())
+        db.compact()
+    assert Database.open(path).collection("users", model=User).get(1) == sample_user()
+
+
+def test_unsupported_snapshot_version_raises(tmp_path):
+    import json
+
+    from local_db import LocalDBError
+
+    path = tmp_path / "app.db"
+    path.write_text(json.dumps({"version": 99, "collections": {}}), encoding="utf-8")
+    with pytest.raises(LocalDBError):
+        Database.open(path)
 
 
 def test_unregistered_collection_data_survives(tmp_path):
