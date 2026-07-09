@@ -5,7 +5,7 @@ apply to memory. The first three steps can fail with zero state change; the appl
 step is pure dict operations on already-validated data and cannot fail.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, KeysView
 from dataclasses import fields
 from datetime import date, datetime
 from enum import Enum
@@ -106,6 +106,26 @@ class Collection[T]:
     def __contains__(self, key: str | int) -> bool:
         return key in self._store
 
+    def __getitem__(self, key: str | int) -> T:
+        record = self._store.get(key)
+        if record is None:
+            raise NotFoundError(f"{self.name}: key {key!r} not found")
+        return from_jsonable(self.model, record)
+
+    def __iter__(self) -> Iterator[str | int]:
+        return iter(self._store)
+
+    def keys(self) -> KeysView[str | int]:
+        return self._store.keys()
+
+    def values(self) -> Iterator[T]:
+        for record in self._store.values():
+            yield from_jsonable(self.model, record)
+
+    def items(self) -> Iterator[tuple[str | int, T]]:
+        for pk, record in self._store.items():
+            yield pk, from_jsonable(self.model, record)
+
     # -- mutations -----------------------------------------------------------
 
     def insert(self, obj: T) -> None:
@@ -131,6 +151,35 @@ class Collection[T]:
                 self._bucket_discard(buckets, old[fname], pk)
                 buckets.setdefault(record[fname], set()).add(pk)
         self._after_apply()
+
+    def upsert(self, obj: T) -> None:
+        """Insert or full-replace by primary key."""
+        record = to_jsonable(obj)
+        pk = record[self.key]
+        old = self._store.get(pk)
+        # "update" replays as an absolute-state upsert, so one op covers both cases.
+        self._wal_append({"op": "update", "c": self.name, "k": pk, "d": record})
+        self._store[pk] = record
+        if old is None:
+            self._index_add(pk, record)
+        else:
+            for fname, buckets in self._indexes.items():
+                if old[fname] != record[fname]:
+                    self._bucket_discard(buckets, old[fname], pk)
+                    buckets.setdefault(record[fname], set()).add(pk)
+        self._after_apply()
+
+    def __setitem__(self, key: str | int, obj: T) -> None:
+        record = to_jsonable(obj)
+        if record[self.key] != key:
+            raise ValueError(
+                f"{self.name}: assignment key {key!r} does not match "
+                f"{self.model.__name__}.{self.key}={record[self.key]!r}"
+            )
+        self.upsert(obj)
+
+    def __delitem__(self, key: str | int) -> None:
+        self.delete(key)
 
     def delete(self, key: str | int) -> None:
         record = self._store.get(key)

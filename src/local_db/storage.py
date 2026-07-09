@@ -8,33 +8,42 @@ from pathlib import Path
 
 from local_db.errors import CorruptWALError, LocalDBError
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 3
+# Older versions read fine: v1 has no "lists"/"kinds", v2 has "lists" but no "kinds".
+_READABLE_VERSIONS = (1, 2, SNAPSHOT_VERSION)
 
-# Raw in-memory shape: {collection_name: {key: record_dict}}
+# Raw in-memory shapes: {name: {key: record_dict}}, {name: [value, ...]}, {name: kind_str}
 RawStores = dict[str, dict[str | int, dict]]
+RawLists = dict[str, list]
+RawKinds = dict[str, str]
 
 
-def read_snapshot(path: Path) -> RawStores:
-    """Load the snapshot file into raw per-collection stores. Missing file = empty db."""
+def read_snapshot(path: Path) -> tuple[RawStores, RawLists, RawKinds]:
+    """Load the snapshot into raw stores, ordered lists, and kind tags. Missing file = empty."""
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {}
+        return {}, {}, {}
     doc = json.loads(text)
-    if doc.get("version") != SNAPSHOT_VERSION:
+    if doc.get("version") not in _READABLE_VERSIONS:
         raise LocalDBError(f"unsupported snapshot version {doc.get('version')!r} in {path}")
-    return {
+    stores = {
         name: {key: record for key, record in pairs} for name, pairs in doc["collections"].items()
     }
+    lists = {name: list(items) for name, items in doc.get("lists", {}).items()}
+    kinds = dict(doc.get("kinds", {}))
+    return stores, lists, kinds
 
 
-def write_snapshot(path: Path, stores: RawStores) -> None:
+def write_snapshot(path: Path, stores: RawStores, lists: RawLists, kinds: RawKinds) -> None:
     """Atomically write the snapshot: temp file + fsync + os.replace."""
     doc = {
         "version": SNAPSHOT_VERSION,
         "collections": {
             name: [[key, record] for key, record in store.items()] for name, store in stores.items()
         },
+        "lists": lists,
+        "kinds": kinds,
     }
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
     try:
@@ -52,7 +61,12 @@ def write_snapshot(path: Path, stores: RawStores) -> None:
 class WAL:
     """Append-only JSON-lines log of mutations.
 
-    Each line: {"op": "insert"|"update"|"delete", "c": collection, "k": key, "d": record?}.
+    Each line is one op tagged with the registrant's "knd" (kind). Keyed ops carry a
+    primary key: {"op": "insert"|"update"|"delete", "c": name, "k": key, "d": record?}.
+    Ordered ops carry the whole array as absolute state: {"op": "list", "c": name, "d": [...]}.
+    Every op is absolute state, so replay is idempotent (safe against a stale WAL replayed
+    onto an already-compacted snapshot).
+
     A torn final line (partial write at kill time) is ignored on replay and truncated
     away before the next append; a corrupt non-final line raises CorruptWALError.
     """
